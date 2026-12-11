@@ -21,6 +21,7 @@ from typing import Optional
 from .batch import run_many
 from .executor import XMLAExecutor, safe_mdx
 from .introspect import CubeIntrospector, render_structure
+from .knowledge import check_names, render_knowledge
 from .llm import ClaudeClient
 from .probe import Probe
 from .producer import MdxProducer
@@ -87,7 +88,8 @@ def _cube_name() -> str:
     return name
 
 
-def build_server(*, llm=None, producer=None, verifier=None, executor_factory=None, scope=None):
+def build_server(*, llm=None, producer=None, verifier=None, executor_factory=None, scope=None,
+                 knowledge=None):
     """Construct the FastMCP server with the four read-only tools.
 
     The three open-core seams are injectable so a private trust layer plugs in WITHOUT
@@ -97,7 +99,8 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     correctly-configured executor is built per request. ``scope(mdx)`` is handed to the
     default executor and runs on every statement (a custom ``executor_factory`` owns its own).
     The LLM is built only when ``mdx_ask`` / ``mdx_explain`` first runs, so the read tools
-    work with no LLM configured at all.
+    work with no LLM configured at all. ``knowledge`` is a ``KnowledgeSource``: its items go
+    into every ``mdx_ask`` prompt and are returned by ``mdx_context``.
     """
     from mcp.server.fastmcp import FastMCP
 
@@ -131,7 +134,8 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         """
         if k is None:
             k = int(os.environ.get("MDX_MCP_K", "3"))
-        candidates = _producer().candidates(question, _cube_skills(), k=k)
+        kb = render_knowledge(knowledge.context(question)) if knowledge is not None else ""
+        candidates = _producer().candidates(question, _cube_skills(), k=k, knowledge=kb)
         answer = verifier.verify(candidates, make_executor())
         return answer.to_dict()
 
@@ -148,6 +152,20 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         prompt = ("Explain this MDX query in 3-4 plain sentences — the measure, the slice/context, "
                   "and what single value it returns:\n\n" + mdx)
         return _llm().complete(prompt)
+
+    @mcp.tool()
+    def mdx_context(question: str) -> dict:
+        """The business knowledge the deployment holds for this question (glossary, rules,
+        statements, structure notes), each with its source. Unresolved items say so."""
+        items = knowledge.context(question) if knowledge is not None else []
+        return {"items": [i.to_dict() for i in items], "text": render_knowledge(items)}
+
+    @mcp.tool()
+    def mdx_check(mdx: str) -> dict:
+        """Check an MDX query's measure and hierarchy names against the cube's real structure
+        BEFORE running it. Returns {ok, problems}."""
+        problems = check_names(mdx, _cube_structure())
+        return {"ok": not problems, "problems": problems}
 
     @mcp.tool()
     def mdx_structure() -> dict:

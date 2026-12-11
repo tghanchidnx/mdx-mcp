@@ -46,10 +46,13 @@ def extract_mdx(raw: str) -> str:
     return text.strip().rstrip(";").strip()
 
 
-def _prompt(question: str, cube_skills: str, lens: str, shape: str = "cell") -> str:
+def _prompt(question: str, cube_skills: str, lens: str, shape: str = "cell",
+            knowledge: str = "") -> str:
     parts = []
     if cube_skills.strip():
         parts.append("You are querying this OLAP cube:\n" + cube_skills.strip())
+    if knowledge.strip():
+        parts.append(knowledge.strip())
     parts.append(f"Question: {question}")
     parts.append(f"Write MDX using {lens}.")
     if shape == "cell":
@@ -78,11 +81,13 @@ class MdxProducer:
         self._llm = llm
 
     def candidates(self, question: str, cube_skills: str = "", k: int = 3,
-                    shape: str = "cell") -> list[str]:
+                    shape: str = "cell", knowledge: str = "") -> list[str]:
         """Generate up to *k* candidate MDX strings.
 
         ``shape`` controls what kind of MDX is requested (see module docstring):
         ``"cell"`` (default, back-compat), ``"cellset"``, or ``"auto"``. Raises
+        ``knowledge`` is a rendered business-knowledge block (see ``knowledge.render_knowledge``)
+        placed after the cube block in every candidate's prompt. Raises
         ``ValueError`` immediately on an unrecognized shape — *before* any LLM call, so
         the error is never swallowed by the per-candidate failure handling below.
         """
@@ -91,7 +96,7 @@ class MdxProducer:
         out: list[str] = []
         for i in range(max(1, k)):
             lens = _LENSES[i % len(_LENSES)]
-            prompt = _prompt(question, cube_skills, lens, shape)
+            prompt = _prompt(question, cube_skills, lens, shape, knowledge)
             try:
                 raw = self._llm.complete(prompt)
             except Exception:
