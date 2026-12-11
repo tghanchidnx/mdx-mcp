@@ -77,13 +77,15 @@ def test_requested_timeout_above_the_maximum_is_clamped(monkeypatch):
 
 # -- timeout reported clearly -------------------------------------------------------
 
-def test_socket_timeout_becomes_query_timeout_with_a_suggestion(monkeypatch):
+def test_socket_timeout_becomes_an_unconfirmed_query_timeout_without_a_suggestion(monkeypatch):
+    # codex 201445Z: a connection timeout does not prove the server stopped the query, so it is
+    # reported as unconfirmed and no retry is suggested (changed from the earlier 4x suggestion).
     monkeypatch.setattr(xm.urllib.request, "urlopen", _Rec(raise_exc=socket.timeout("timed out")))
     with pytest.raises(QueryTimeout) as exc:
         XMLAClient("http://t4/x", "Cat", max_timeout=600).execute_cells("SELECT 1 ON 0 FROM [C]",
                                                                          timeout_s=30)
-    assert exc.value.timeout_s == 30 and exc.value.suggested_timeout_s == 120
-    assert exc.value.max_timeout_s == 600
+    assert exc.value.timeout_s == 30 and exc.value.suggested_timeout_s is None
+    assert exc.value.confirmed is False and exc.value.max_timeout_s == 600
 
 
 def test_server_side_timeout_error_becomes_query_timeout(monkeypatch):

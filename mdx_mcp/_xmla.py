@@ -35,22 +35,32 @@ class XMLAError(RuntimeError):
 
 
 class QueryTimeout(XMLAError):
-    """The query did not finish within ``timeout_s`` seconds (the server was told to stop it).
+    """The query did not finish within ``timeout_s`` seconds.
 
-    ``suggested_timeout_s`` is a longer limit worth one retry (4x, never above
-    ``max_timeout_s``); ``None`` means the limit is already the maximum, so the query itself
-    has to get smaller. :meth:`to_reply` is the structured answer a tool returns.
+    ``confirmed=True``: the server itself reported the timeout/cancel, so the query is stopped.
+    ``confirmed=False``: only the connection timed out. We sent a limit, but nothing came back
+    to prove the server stopped, so the query may still be running; a retry is not proven safe.
+
+    ``suggested_timeout_s`` (confirmed only) is a longer limit worth one retry (4x, never above
+    ``max_timeout_s``); ``None`` means it is already the maximum, or the outcome is unknown.
+    :meth:`to_reply` is the structured answer a tool returns.
     """
 
-    def __init__(self, timeout_s: int, max_timeout_s: int, detail: str = "") -> None:
+    def __init__(self, timeout_s: int, max_timeout_s: int, detail: str = "",
+                 confirmed: bool = True) -> None:
         self.timeout_s = int(timeout_s)
         self.max_timeout_s = int(max_timeout_s)
+        self.confirmed = bool(confirmed)
         self.suggested_timeout_s = (min(self.max_timeout_s, self.timeout_s * 4)
-                                    if self.timeout_s < self.max_timeout_s else None)
+                                    if self.confirmed and self.timeout_s < self.max_timeout_s else None)
         self.detail = detail
         super().__init__(self.message())
 
     def message(self) -> str:
+        if not self.confirmed:
+            return (f"No answer came back within {self.timeout_s}s (the connection timed out). The "
+                    f"server did not confirm the query ended, so it may still be running; do not "
+                    f"assume a retry is safe or free. Narrow the query, or wait and ask again.")
         head = f"The query did not finish within {self.timeout_s}s and the server stopped it."
         if self.suggested_timeout_s:
             return (f"{head} If the question needs it, retry with timeout_s={self.suggested_timeout_s} "
@@ -59,12 +69,15 @@ class QueryTimeout(XMLAError):
                 f"(fewer members, a shorter period, fewer axes) or ask the user.")
 
     def to_reply(self) -> dict:
-        return {"status": "timeout", "timeout_s": self.timeout_s,
+        return {"status": "timeout" if self.confirmed else "timeout_unconfirmed",
+                "confirmed": self.confirmed, "timeout_s": self.timeout_s,
                 "suggested_timeout_s": self.suggested_timeout_s,
                 "max_timeout_s": self.max_timeout_s, "message": self.message()}
 
 
 # How SSAS words a timeout/cancel in-band. Only read as a timeout because we always send one.
+# Names in the error echo the query ([Measures].[Timeout Count]); only the prose may say 'timeout'.
+_NAMES = re.compile(r"\[(?:[^\]]|\]\])*\]|'[^']*'|\"[^\"]*\"")
 _TIMEOUT_TEXT = re.compile(r"time-?\s?out|timed out|time limit|cancell?ed", re.IGNORECASE)
 # The socket waits this much longer than the server's limit, so the server stops first and
 # its own error comes back (a client that hangs up first leaves the cube still running).
@@ -144,7 +157,7 @@ class XMLAClient:
                     body = resp.read()
         except Exception as exc:  # transport failure
             if _is_socket_timeout(exc):
-                raise QueryTimeout(limit, self.max_timeout, str(exc)) from exc
+                raise QueryTimeout(limit, self.max_timeout, str(exc), confirmed=False) from exc
             raise XMLAError(f"XMLA POST to {self.endpoint} failed: {exc}") from exc
         try:
             root = ET.fromstring(body)
@@ -159,7 +172,7 @@ class XMLAClient:
         for el in root.iter():
             if _local(el.tag) in ("Error", "Exception"):
                 desc = el.get("Description") or "".join(el.itertext()).strip()
-                if _TIMEOUT_TEXT.search(desc):
+                if _TIMEOUT_TEXT.search(_NAMES.sub(" ", desc)):
                     raise QueryTimeout(limit, self.max_timeout, desc[:300])
                 raise XMLAError(f"XMLA query error: {desc[:300]}")
         return root

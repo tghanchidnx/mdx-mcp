@@ -16,14 +16,15 @@ Configuration (env):
 from __future__ import annotations
 
 import os
+import threading
 from functools import lru_cache
 from typing import Optional
 
 from ._xmla import QueryTimeout
 from .batch import cells_to_dicts, run_many
-from .executor import XMLAExecutor, safe_mdx
+from .executor import NameCheckError, XMLAExecutor, safe_mdx
 from .introspect import CubeIntrospector, render_structure
-from .knowledge import check_names, render_knowledge
+from .knowledge import check_names, render_knowledge, structure_gaps
 from .llm import ClaudeClient
 from .probe import Probe
 from .producer import MdxProducer
@@ -63,10 +64,10 @@ def _conf() -> dict:
             "client_options": opts}
 
 
-def _executor(scope=None) -> XMLAExecutor:
+def _executor(scope=None, names=None) -> XMLAExecutor:
     c = _conf()
     return XMLAExecutor(c["endpoint"], c["catalog"], username=c["username"],
-                        password=c["password"], scope=scope, **c["client_options"])
+                        password=c["password"], scope=scope, names=names, **c["client_options"])
 
 
 def _introspector() -> CubeIntrospector:
@@ -80,9 +81,35 @@ def _cube_skills() -> str:
     return _introspector().skills()
 
 
-@lru_cache(maxsize=1)
+_STRUCTURE: dict = {}
+_STRUCTURE_LOCK = threading.Lock()
+
+
 def _cube_structure() -> dict:
-    return _introspector().structure()
+    """The cube's structure, read once and kept — but ONLY when complete. A read that came back
+    short (a transient failure, a wrong cube name) is returned as is and NOT kept, so the next
+    call reads again instead of refusing every query until restart. One reader at a time, so a
+    batch does not start a burst of Discovers on the 4-slot gate."""
+    with _STRUCTURE_LOCK:
+        if "s" in _STRUCTURE:
+            return _STRUCTURE["s"]
+        s = _introspector().structure()
+        if not structure_gaps(s):
+            _STRUCTURE["s"] = s
+        return s
+
+
+def _name_guard(mdx: str) -> None:
+    """The enforced name check: every statement the default executor sends passes it."""
+    s = _cube_structure()          # looked up at call time (tests replace it)
+    gaps = structure_gaps(s)
+    if gaps:
+        raise NameCheckError("names not checked: the cube structure could not be read in full ("
+                             + "; ".join(gaps) + "). Nothing was sent to the cube.")
+    problems = check_names(mdx, s)
+    if problems:
+        raise NameCheckError("not sent to the cube: " + "; ".join(problems)
+                             + ". Use mdx_structure or mdx_members to find the real names.")
 
 
 def _cube_name() -> str:
@@ -92,8 +119,17 @@ def _cube_name() -> str:
     return name
 
 
+def _accepts_knowledge(producer) -> bool:
+    import inspect
+    try:
+        params = inspect.signature(producer.candidates).parameters
+    except (TypeError, ValueError):
+        return True
+    return "knowledge" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def build_server(*, llm=None, producer=None, verifier=None, executor_factory=None, scope=None,
-                 knowledge=None):
+                 knowledge=None, name_guard: bool = True):
     """Construct the FastMCP server with the four read-only tools.
 
     The three open-core seams are injectable so a private trust layer plugs in WITHOUT
@@ -104,14 +140,21 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     default executor and runs on every statement (a custom ``executor_factory`` owns its own).
     The LLM is built only when ``mdx_ask`` / ``mdx_explain`` first runs, so the read tools
     work with no LLM configured at all. ``knowledge`` is a ``KnowledgeSource``: its items go
-    into every ``mdx_ask`` prompt and are returned by ``mdx_context``.
+    into every ``mdx_ask`` prompt and are returned by ``mdx_context``. ``name_guard`` (default
+    True) makes the measure/hierarchy name check run on EVERY statement of the default executor
+    (after ``scope``): an invented name, or a structure that cannot be read in full, is refused
+    before the cube is contacted. It is a code switch for embedders, not an environment setting;
+    a custom ``executor_factory`` owns its own guards.
     """
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP("mdx-mcp")
     verifier = verifier or SelfConsistencyVerifier()
-    make_executor = executor_factory or (lambda: _executor(scope))
+    make_executor = executor_factory or (lambda: _executor(scope, _name_guard if name_guard else None))
     lazy: dict = {"llm": llm, "producer": producer}
+    if producer is not None and knowledge is not None and not _accepts_knowledge(producer):
+        raise ValueError("knowledge is configured but the injected producer's candidates() takes no "
+                         "'knowledge' argument; it would be silently dropped. Add the argument.")
 
     def _llm():
         if lazy["llm"] is None:
@@ -139,7 +182,8 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         if k is None:
             k = int(os.environ.get("MDX_MCP_K", "3"))
         kb = render_knowledge(knowledge.context(question)) if knowledge is not None else ""
-        candidates = _producer().candidates(question, _cube_skills(), k=k, knowledge=kb)
+        extra = {"knowledge": kb} if kb else {}   # an old-signature producer is called as before
+        candidates = _producer().candidates(question, _cube_skills(), k=k, **extra)
         answer = verifier.verify(candidates, make_executor())
         return answer.to_dict()
 
@@ -178,8 +222,14 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     def mdx_check(mdx: str) -> dict:
         """Check an MDX query's measure and hierarchy names against the cube's real structure
         BEFORE running it. Returns {ok, problems}."""
-        problems = check_names(mdx, _cube_structure())
-        return {"ok": not problems, "problems": problems}
+        s = _cube_structure()
+        gaps = structure_gaps(s)
+        if gaps:
+            return {"ok": False, "status": "incomplete", "problems": [],
+                    "unavailable": gaps,
+                    "message": "Names were NOT checked: the cube structure could not be read in full."}
+        problems = check_names(mdx, s)
+        return {"ok": not problems, "status": "checked", "problems": problems}
 
     @mcp.tool()
     def mdx_structure() -> dict:

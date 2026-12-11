@@ -33,6 +33,11 @@ class UnsafeMdxError(ValueError):
     """Raised when an MDX statement is not a single read-only SELECT/WITH query."""
 
 
+class NameCheckError(UnsafeMdxError):
+    """The query names a measure/hierarchy the cube does not have, or the names could not be
+    checked at all. A failed candidate for the verifier, never a crash."""
+
+
 def safe_mdx(mdx: str) -> str:
     """Return the MDX if it is a SINGLE read-only query, else raise ``UnsafeMdxError``.
 
@@ -93,22 +98,28 @@ class XMLAExecutor:
 
     ``scope`` is an optional hook ``scope(mdx) -> None`` that raises (e.g. ``ScopeError``)
     when the MDX reaches outside what this caller may read. It runs on EVERY statement,
-    after ``safe_mdx`` and before the cube is contacted, so no caller can skip it.
+    after ``safe_mdx`` and before the cube is contacted, so no caller can skip it. ``names`` is
+    the same kind of hook for the name check (``names(mdx)`` raises :class:`NameCheckError`);
+    it runs after ``scope``.
     Extra keyword options (``effective_user``, ``command_timeout``, ``max_concurrency``)
     pass through to :class:`XMLAClient`.
     """
 
     def __init__(self, endpoint: str, catalog: str, *, username: Optional[str] = None,
                  password: Optional[str] = None, timeout: float = 30.0,
-                 scope: Optional[Callable[[str], None]] = None, **client_options) -> None:
+                 scope: Optional[Callable[[str], None]] = None,
+                 names: Optional[Callable[[str], None]] = None, **client_options) -> None:
         self._client = XMLAClient(endpoint, catalog, username=username, password=password,
                                   timeout=timeout, **client_options)
         self._scope = scope
+        self._names = names
 
     def _guard(self, mdx: str) -> str:
         mdx = safe_mdx(mdx)
         if self._scope is not None:
             self._scope(mdx)
+        if self._names is not None:     # last, so a scope refusal never costs a schema read
+            self._names(mdx)
         return mdx
 
     def run(self, mdx: str, timeout_s: Optional[int] = None) -> Optional[float]:

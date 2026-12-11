@@ -80,7 +80,14 @@ _STRING = re.compile(r"'[^']*'|\"[^\"]*\"")
 _COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*|--[^\n]*", re.DOTALL)
 _CHAIN = re.compile(r"\[(?:[^\]]|\]\])*\](?:\.&?\[(?:[^\]]|\]\])*\])*")
 _PART = re.compile(r"&?\[(?:[^\]]|\]\])*\]")
-_WITH_MEMBER = re.compile(r"\bMEMBER\s+(\[(?:[^\]]|\]\])*\](?:\.\[(?:[^\]]|\]\])*\])*)", re.IGNORECASE)
+_NAME_PART = r"(?:\[(?:[^\]]|\]\])*\]|\w+)"
+_WITH_MEMBER = re.compile(r"\bMEMBER\s+(" + _NAME_PART + r"(?:\." + _NAME_PART + r")*)", re.IGNORECASE)
+
+
+def _bracketed(name: str) -> str:
+    """``Measures.X`` and ``[Measures].[X]`` are the same member: compare in bracketed form."""
+    return ".".join(p if p.startswith("[") else f"[{p}]"
+                    for p in re.findall(_NAME_PART, name)).lower()
 
 
 def check_names(mdx: str, structure: dict) -> list[str]:
@@ -88,14 +95,15 @@ def check_names(mdx: str, structure: dict) -> list[str]:
 
     Checks measures and hierarchies (the names a model most often invents). Member keys
     (``&[...]``) and level/member names are left to the cube, which knows them. Calculated
-    members defined in the query's own ``WITH`` are accepted. A part of the structure the
-    server would not report (empty list) is not checked rather than reported as wrong.
+    members defined in the query's own ``WITH`` are accepted. Callers decide
+    first whether the structure is complete (:func:`structure_gaps`); this function compares
+    against exactly what it is given.
     """
     text = _COMMENT.sub(" ", _STRING.sub("''", mdx or ""))
     measures = {m["unique_name"].lower() for m in structure.get("measures", [])}
     hiers = {h["unique_name"].lower() for h in structure.get("hierarchies", [])}
     dims = {d["unique_name"].lower() for d in structure.get("dimensions", [])}
-    defined = {m.group(1).lower() for m in _WITH_MEMBER.finditer(text)}
+    defined = {_bracketed(m.group(1)) for m in _WITH_MEMBER.finditer(text)}
     problems: list[str] = []
     seen: set[str] = set()
     for chain in _CHAIN.findall(text):
@@ -104,17 +112,17 @@ def check_names(mdx: str, structure: dict) -> list[str]:
             continue  # cube name, a named set, or a bare dimension
         head = ".".join(parts[:2]).lower()
         if parts[0].lower() == "[measures]":
-            if measures and head not in measures and head not in defined and head not in seen:
+            if head not in measures and head not in defined and head not in seen:
                 problems.append(f"unknown measure {'.'.join(parts[:2])}")
                 seen.add(head)
             continue
         if parts[1].startswith("&"):
             key = parts[0].lower()
-            if dims and key not in dims and key not in seen:
+            if key not in dims and key not in seen:
                 problems.append(f"unknown dimension {parts[0]}")
                 seen.add(key)
             continue
-        if hiers and head not in hiers and head not in defined and head not in seen:
+        if head not in hiers and head not in defined and head not in seen:
             problems.append(f"unknown hierarchy {'.'.join(parts[:2])}")
             seen.add(head)
     return problems
@@ -122,11 +130,42 @@ def check_names(mdx: str, structure: dict) -> list[str]:
 
 # -- evidence for a probe-proven fact -------------------------------------------------
 
+HASH_VERSION = "mdx-mcp/result/v2"
+
+# Parts of the structure a name check cannot do without. Measure-group links are not needed.
+_REQUIRED_ROWSETS = ("MDSCHEMA_MEASURES", "MDSCHEMA_HIERARCHIES", "MDSCHEMA_DIMENSIONS")
+
+
+def structure_gaps(structure: dict) -> list[str]:
+    """Why a name check against ``structure`` cannot be trusted ([] = complete).
+
+    A rowset the server would not report, or one that came back EMPTY with nothing marked
+    unavailable (a wrong cube name or no access returns zero rows, not an error), means the
+    check has nothing to compare with. Callers must say so, never report 'checked, ok'."""
+    gone = set(structure.get("unavailable") or [])
+    parts = (("MDSCHEMA_MEASURES", "measures"), ("MDSCHEMA_HIERARCHIES", "hierarchies"),
+             ("MDSCHEMA_DIMENSIONS", "dimensions"))
+    gaps = []
+    for rowset, key in parts:
+        if rowset in gone:
+            gaps.append(f"{rowset} unavailable")
+        elif not structure.get(key):
+            gaps.append(f"{rowset} returned nothing")
+    return gaps
+
+
 def evidence_for(mdx: str, cells: list, *, who: str, when: Optional[str] = None) -> dict:
     """Evidence that a fact came from the cube: the exact MDX, a hash of its result,
-    who ran it and when. Re-running the MDX and re-hashing proves (or disproves) it."""
-    canon = json.dumps([[list(c.unames), list(c.members), c.value] for c in cells],
+    who ran it and when. Re-running the MDX and re-hashing proves (or disproves) it.
+
+    The hash (``hash_version``) covers each cell's unique names, member captions, value and,
+    for a non-numeric cell, its text. A numeric cell's display format is not part of it."""
+    canon = json.dumps({"v": HASH_VERSION,
+                        "cells": [[list(c.unames), list(c.members), c.value,
+                                   getattr(c, "formatted", None) if c.value is None else None]
+                                  for c in cells]},
                        separators=(",", ":"), sort_keys=True)
-    return {"mdx": mdx, "result_sha256": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
+    return {"mdx": mdx, "hash_version": HASH_VERSION,
+            "result_sha256": hashlib.sha256(canon.encode("utf-8")).hexdigest(),
             "cells": len(cells), "who": who,
             "when": when or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
