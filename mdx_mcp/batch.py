@@ -6,6 +6,7 @@ when too many overlap. Results are full cellsets: nothing is truncated here.
 """
 from __future__ import annotations
 
+import contextvars
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
@@ -37,4 +38,9 @@ def run_many(executor, mdxs: list[str], max_parallel: int = HARD_CAP,
     with a suggested longer value, and the others still return."""
     workers = max(1, min(int(max_parallel), HARD_CAP, len(mdxs) or 1))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda m: _one(executor, m, timeout_s), mdxs))
+        # Each job runs in its OWN copy of the caller's context, taken here in the caller's
+        # thread: a scope hook reading the request's principal/tenant (ContextVars) sees the
+        # caller's values, and nothing a job sets leaks to the caller or another job.
+        futures = [pool.submit(contextvars.copy_context().run, _one, executor, m, timeout_s)
+                   for m in mdxs]
+        return [f.result() for f in futures]

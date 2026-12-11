@@ -71,17 +71,24 @@ _TIMEOUT_TEXT = re.compile(r"time-?\s?out|timed out|time limit|cancell?ed", re.I
 _SOCKET_GRACE_S = 15
 
 
-# One semaphore per endpoint, shared by every client in the process: SSAS refuses (503)
+# One semaphore per endpoint, shared by every client in THIS PROCESS: SSAS refuses (503)
 # when too many XMLA requests overlap, so the cap belongs to the endpoint, not the client.
-_GATES: dict[str, threading.BoundedSemaphore] = {}
+# One policy per endpoint: a client asking for a different limit is refused rather than
+# silently given the first client's limit (the requested limit must never lie).
+_GATES: dict[str, tuple[int, threading.BoundedSemaphore]] = {}
 _GATES_LOCK = threading.Lock()
 
 
 def _gate(endpoint: str, size: int) -> threading.BoundedSemaphore:
+    size = max(1, int(size))
     with _GATES_LOCK:
         if endpoint not in _GATES:
-            _GATES[endpoint] = threading.BoundedSemaphore(max(1, size))
-        return _GATES[endpoint]
+            _GATES[endpoint] = (size, threading.BoundedSemaphore(size))
+        existing, sem = _GATES[endpoint]
+        if existing != size:
+            raise ValueError(f"max_concurrency {size} conflicts with the limit {existing} already "
+                             f"in force for {endpoint} in this process; use one limit per endpoint")
+        return sem
 
 
 class XMLAClient:
