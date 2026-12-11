@@ -63,6 +63,17 @@ mdx-mcp        # starts the MCP server (stdio)
 **Quick reads vs answer reads.** `mdx_members` / `mdx_latest` are lookups and are bounded
 inside the MDX. `mdx_run_cells` / `mdx_run_many` are answer reads and are never cut.
 
+**Business knowledge.** `build_server(knowledge=src)` takes any `KnowledgeSource`
+(`context(question) -> list[KnowledgeItem]`, kinds: glossary / rule / statement / structure).
+mdx-mcp keeps no store — plug in whatever already holds your knowledge. Items go into every
+`mdx_ask` prompt with their source cited; an item with no text is shown as *unresolved — ask
+the user*, never guessed. `mdx_context` returns them; `mdx_check` checks a query's measure and
+hierarchy names against the real cube before it runs; `evidence_for` records the MDX, a result
+hash, who and when for any fact a probe proved.
+
+**See it work:** `python examples/agent_flow_demo.py` — one question, offline, on a made-up cube:
+knowledge → structure → quick reads → draft MDX → name check → fix → two queries at once → evidence.
+
 **Scope hook.** `build_server(scope=fn)` (or `XMLAExecutor(scope=fn)`) runs `fn(mdx)` on every
 statement after the read-only guard and before the cube is contacted; raise `ScopeError` to
 refuse. Use it for per-user data limits.

@@ -61,8 +61,9 @@ def _respond(spec: dict, body: str) -> str:
                                       f'name="Axis1"><Tuples>{tuples}</Tuples></Axis></Axes>'
                                       f'<CellData/>')
 
+    on_cols = re.search(r"SELECT \{(\[Measures\]\.\[[^\]]+\])\} ON 0", mdx)
     for measure, value in spec["totals"].items():
-        if measure in mdx:
+        if (on_cols and on_cols.group(1) == measure) or (not on_cols and measure in mdx):
             return _wrap("Execute", _MDD, f'<Axes><Axis name="Axis0"><Tuples>{_member(measure, measure)}'
                                           f'</Tuples></Axis></Axes><CellData><Cell CellOrdinal="0">'
                                           f'<Value>{value}</Value></Cell></CellData>')
