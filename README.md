@@ -37,7 +37,8 @@ export MDX_MCP_CUBE="Your Cube"
 export MDX_MCP_USER="user"           # optional (basic auth)
 export MDX_MCP_PASSWORD_FILE="/run/secrets/olap_pw"   # or MDX_MCP_PASSWORD
 export MDX_MCP_EFFECTIVE_USER="DOMAIN\\user"  # optional: run as this user's cube security
-export MDX_MCP_COMMAND_TIMEOUT=120    # optional: server-side command timeout (seconds)
+export MDX_MCP_COMMAND_TIMEOUT=60     # optional: default server-side timeout per query (seconds)
+export MDX_MCP_MAX_TIMEOUT=600        # optional: the most a caller may ask for with timeout_s
 export MDX_MCP_MAX_CONCURRENCY=4      # optional: overlapping requests per endpoint (default 4)
 export ANTHROPIC_API_KEY="sk-..."    # only for mdx_ask / mdx_explain (read tools need no LLM)
 ```
@@ -62,6 +63,16 @@ mdx-mcp        # starts the MCP server (stdio)
 
 **Quick reads vs answer reads.** `mdx_members` / `mdx_latest` are lookups and are bounded
 inside the MDX. `mdx_run_cells` / `mdx_run_many` are answer reads and are never cut.
+
+**Timeouts the caller can extend.** `mdx_run`, `mdx_run_cells` and `mdx_run_many` take
+`timeout_s` (default 60). It is sent to the server as the XMLA `Timeout`, so the *server*
+stops a slow query (the socket waits a little longer so the server's own answer comes back).
+On a timeout the tool replies `{"status": "timeout", "timeout_s": 60, "suggested_timeout_s":
+240, "message": ...}` — the calling AI can retry with the suggested value (4×, never above
+`MDX_MCP_MAX_TIMEOUT`) or narrow the query. At the maximum, no longer value is offered.
+
+**Values.** Each cell returns `value` (number or null) and `formatted` (the cube's formatted
+value, e.g. `$1,234.50`, or the text of a non-numeric cell).
 
 **Business knowledge.** `build_server(knowledge=src)` takes any `KnowledgeSource`
 (`context(question) -> list[KnowledgeItem]`, kinds: glossary / rule / statement / structure).

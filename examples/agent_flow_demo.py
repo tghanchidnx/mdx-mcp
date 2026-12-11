@@ -45,6 +45,7 @@ SPEC = {
     },
     "data": {"[Work Week].[Fiscal Weeks].[Week]": WEEKS, "[Site].[Plants].[Plant]": SITES},
     "totals": {"[Measures].[Hours Logged]": 52.5, "[Measures].[Overtime]": 12.5},
+    "slow": {"[Measures].[Hours Logged]} ON 0, [Work Week].[Fiscal Weeks].[Week].MEMBERS * ": 150},
 }
 
 KNOWLEDGE = StaticKnowledge([
@@ -101,6 +102,15 @@ def main():
                      f"{{[Measures].[Hours Logged]}}), 1) ON 1 FROM [{CUBE}] WHERE ({north})")
         step(8, "evidence for the learned fact 'latest week' (evidence_for)",
              evidence_for(probe_mdx, ex.run_cells(probe_mdx), who="demo-agent"))
+
+        big = (f"SELECT {{[Measures].[Hours Logged]}} ON 0, [Work Week].[Fiscal Weeks].[Week].MEMBERS * "
+               f"[Site].[Plants].[Plant].MEMBERS ON 1 FROM [{CUBE}]")
+        first = run_many(ex, [big], timeout_s=60)[0]
+        step(9, "a big query times out -> the reply says what to retry with",
+             {k: first[k] for k in ("status", "timeout_s", "suggested_timeout_s", "message")})
+        retry = run_many(ex, [big], timeout_s=first["suggested_timeout_s"])[0]
+        print(f"-> retried with timeout_s={first['suggested_timeout_s']}: "
+              f"{'cells returned' if 'cells' in retry else retry.get('status')}")
 
         print(f"\nANSWER: North Mill logged {out[0]['cells'][0]['value']} overtime hours in "
               f"{latest['caption']} ({out[1]['cells'][0]['value']} hours logged; overtime per [g-overtime]).")

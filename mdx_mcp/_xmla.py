@@ -16,7 +16,10 @@ Most NL→MDX questions target "one number", so ``execute`` parses only the firs
 from __future__ import annotations
 
 import base64
+import re
+import socket
 import threading
+import urllib.error
 import urllib.request
 from typing import Any, Optional
 from xml.etree import ElementTree as ET
@@ -29,6 +32,43 @@ _ROW = "urn:schemas-microsoft-com:xml-analysis:rowset"
 
 class XMLAError(RuntimeError):
     """An XMLA transport/SOAP fault or unparneable response."""
+
+
+class QueryTimeout(XMLAError):
+    """The query did not finish within ``timeout_s`` seconds (the server was told to stop it).
+
+    ``suggested_timeout_s`` is a longer limit worth one retry (4x, never above
+    ``max_timeout_s``); ``None`` means the limit is already the maximum, so the query itself
+    has to get smaller. :meth:`to_reply` is the structured answer a tool returns.
+    """
+
+    def __init__(self, timeout_s: int, max_timeout_s: int, detail: str = "") -> None:
+        self.timeout_s = int(timeout_s)
+        self.max_timeout_s = int(max_timeout_s)
+        self.suggested_timeout_s = (min(self.max_timeout_s, self.timeout_s * 4)
+                                    if self.timeout_s < self.max_timeout_s else None)
+        self.detail = detail
+        super().__init__(self.message())
+
+    def message(self) -> str:
+        head = f"The query did not finish within {self.timeout_s}s and the server stopped it."
+        if self.suggested_timeout_s:
+            return (f"{head} If the question needs it, retry with timeout_s={self.suggested_timeout_s} "
+                    f"(maximum {self.max_timeout_s}s); otherwise narrow the query.")
+        return (f"{head} That is already the maximum ({self.max_timeout_s}s): narrow the query "
+                f"(fewer members, a shorter period, fewer axes) or ask the user.")
+
+    def to_reply(self) -> dict:
+        return {"status": "timeout", "timeout_s": self.timeout_s,
+                "suggested_timeout_s": self.suggested_timeout_s,
+                "max_timeout_s": self.max_timeout_s, "message": self.message()}
+
+
+# How SSAS words a timeout/cancel in-band. Only read as a timeout because we always send one.
+_TIMEOUT_TEXT = re.compile(r"time-?\s?out|timed out|time limit|cancell?ed", re.IGNORECASE)
+# The socket waits this much longer than the server's limit, so the server stops first and
+# its own error comes back (a client that hangs up first leaves the cube still running).
+_SOCKET_GRACE_S = 15
 
 
 # One semaphore per endpoint, shared by every client in the process: SSAS refuses (503)
@@ -48,29 +88,37 @@ class XMLAClient:
     """A tiny SOAP XMLA client. ``endpoint`` is the msmdpump/XMLA URL; ``catalog`` the DB.
 
     ``effective_user`` sends ``EffectiveUserName`` (the server applies that user's cube
-    security; the connecting account must be allowed to impersonate). ``command_timeout``
-    sends the XMLA ``Timeout`` property in seconds — the SERVER stops the command, which a
-    client-side socket timeout alone never does. ``max_concurrency`` caps overlapping
+    security; the connecting account must be allowed to impersonate). Every request sends
+    the XMLA ``Timeout`` property — the SERVER stops the command, which a client-side socket
+    timeout alone never does. ``command_timeout`` is the default (60s); each call may pass
+    ``timeout_s`` to extend it, up to ``max_timeout`` (600s). A timeout raises
+    :class:`QueryTimeout` with a suggested longer value. ``max_concurrency`` caps overlapping
     requests per endpoint across the process (extra requests wait, they are not dropped).
     """
 
     def __init__(self, endpoint: str, catalog: str, *, username: Optional[str] = None,
                  password: Optional[str] = None, timeout: float = 30.0,
                  effective_user: Optional[str] = None, command_timeout: Optional[int] = None,
-                 max_concurrency: int = 4) -> None:
+                 max_concurrency: int = 4, max_timeout: int = 600) -> None:
         self.endpoint = endpoint
         self.catalog = catalog
         self.timeout = timeout
         self.effective_user = effective_user
-        self.command_timeout = command_timeout
+        self.max_timeout = int(max_timeout)
+        self.command_timeout = min(int(command_timeout or 60), self.max_timeout)
         self._gate = _gate(endpoint, max_concurrency)
         self._auth = None
         if username is not None:
             raw = f"{username}:{password or ''}".encode("utf-8")
             self._auth = "Basic " + base64.b64encode(raw).decode("ascii")
 
+    def _limit(self, timeout_s: Optional[int]) -> int:
+        """The server-side limit for one request: the caller's, else the default; never
+        above the maximum, never below 1."""
+        return max(1, min(int(timeout_s) if timeout_s else self.command_timeout, self.max_timeout))
+
     # -- transport ---------------------------------------------------------
-    def _post(self, soap_body: str, soap_action: str) -> ET.Element:
+    def _post(self, soap_body: str, soap_action: str, limit: Optional[int] = None) -> ET.Element:
         envelope = (
             f'<?xml version="1.0" encoding="utf-8"?>'
             f'<Envelope xmlns="{_ENV}"><Body>{soap_body}</Body></Envelope>'
@@ -82,11 +130,14 @@ class XMLAClient:
         if self._auth:
             headers["Authorization"] = self._auth
         req = urllib.request.Request(self.endpoint, data=envelope, headers=headers, method="POST")
+        limit = limit or self.command_timeout
         try:
             with self._gate:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=max(self.timeout, limit + _SOCKET_GRACE_S)) as resp:
                     body = resp.read()
         except Exception as exc:  # transport failure
+            if _is_socket_timeout(exc):
+                raise QueryTimeout(limit, self.max_timeout, str(exc)) from exc
             raise XMLAError(f"XMLA POST to {self.endpoint} failed: {exc}") from exc
         try:
             root = ET.fromstring(body)
@@ -101,14 +152,15 @@ class XMLAClient:
         for el in root.iter():
             if _local(el.tag) in ("Error", "Exception"):
                 desc = el.get("Description") or "".join(el.itertext()).strip()
+                if _TIMEOUT_TEXT.search(desc):
+                    raise QueryTimeout(limit, self.max_timeout, desc[:300])
                 raise XMLAError(f"XMLA query error: {desc[:300]}")
         return root
 
-    def _props(self, extra: str = "") -> str:
+    def _props(self, extra: str = "", limit: Optional[int] = None) -> str:
         if self.effective_user:
             extra += f"<EffectiveUserName>{_xml_escape(self.effective_user)}</EffectiveUserName>"
-        if self.command_timeout:
-            extra += f"<Timeout>{int(self.command_timeout)}</Timeout>"
+        extra += f"<Timeout>{int(limit or self.command_timeout)}</Timeout>"
         return (
             "<Properties><PropertyList>"
             f"<Catalog>{self.catalog}</Catalog>"
@@ -117,17 +169,17 @@ class XMLAClient:
         )
 
     # -- operations --------------------------------------------------------
-    def execute(self, mdx: str) -> Optional[float]:
+    def execute(self, mdx: str, timeout_s: Optional[int] = None) -> Optional[float]:
         """Run an MDX statement; return the first cell value as float (or None)."""
         body = (
             f'<Execute xmlns="{_XMLA}">'
             f"<Command><Statement>{_xml_escape(mdx)}</Statement></Command>"
-            f"{self._props()}</Execute>"
+            f"{self._props(limit=self._limit(timeout_s))}</Execute>"
         )
-        root = self._post(body, "Execute")
+        root = self._post(body, "Execute", self._limit(timeout_s))
         return parse_first_cell(root)
 
-    def execute_cells(self, mdx: str) -> "list":
+    def execute_cells(self, mdx: str, timeout_s: Optional[int] = None) -> "list":
         """Run an MDX statement; return the FULL cellset as ordered ``Cell`` records.
 
         Companion to :meth:`execute` for multi-cell results (rankings/breakdowns) — same
@@ -136,12 +188,12 @@ class XMLAClient:
         body = (
             f'<Execute xmlns="{_XMLA}">'
             f"<Command><Statement>{_xml_escape(mdx)}</Statement></Command>"
-            f"{self._props()}</Execute>"
+            f"{self._props(limit=self._limit(timeout_s))}</Execute>"
         )
-        root = self._post(body, "Execute")
+        root = self._post(body, "Execute", self._limit(timeout_s))
         return parse_cells(root)
 
-    def execute_axes(self, mdx: str) -> "list":
+    def execute_axes(self, mdx: str, timeout_s: Optional[int] = None) -> "list":
         """Run an MDX statement; return its non-slicer axes as (unique_name, caption) tuples.
 
         For member lists (``SELECT {} ON 0, <set> ON 1``) — those return members but no cells.
@@ -149,9 +201,9 @@ class XMLAClient:
         body = (
             f'<Execute xmlns="{_XMLA}">'
             f"<Command><Statement>{_xml_escape(mdx)}</Statement></Command>"
-            f"{self._props()}</Execute>"
+            f"{self._props(limit=self._limit(timeout_s))}</Execute>"
         )
-        return parse_axes(self._post(body, "Execute"))
+        return parse_axes(self._post(body, "Execute", self._limit(timeout_s)))
 
     def discover(self, rowset: str, restrictions: Optional[dict[str, str]] = None) -> list[dict[str, Any]]:
         """Run a Discover request for a schema rowset; return row dicts."""
@@ -232,7 +284,7 @@ def parse_cells(root: ET.Element) -> "list":
                 unames.append(uname)
                 members.append(caption)
         cells.append(Cell(members=tuple(members), value=_cell_value(cell_el),
-                          unames=tuple(unames)))
+                          unames=tuple(unames), formatted=_cell_formatted(cell_el)))
     return cells
 
 
@@ -287,6 +339,33 @@ def _cell_value(cell_el: ET.Element) -> Optional[float]:
             except ValueError:
                 return None
     return None
+
+
+def _cell_formatted(cell_el: ET.Element) -> Optional[str]:
+    """The cube's formatted value (FmtValue); for a non-numeric cell with no FmtValue, the
+    raw text — so text cells are not lost as None."""
+    fmt = raw = None
+    for child in cell_el:
+        tag = _local(child.tag)
+        if tag == "FmtValue":
+            fmt = (child.text or "").strip()
+        elif tag == "Value":
+            raw = (child.text or "").strip()
+    if fmt:
+        return fmt
+    if raw:
+        try:
+            float(raw)
+        except ValueError:
+            return raw
+    return None
+
+
+def _is_socket_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(exc, urllib.error.URLError) and isinstance(reason, (socket.timeout, TimeoutError))
 
 
 def parse_rowset(root: ET.Element) -> list[dict[str, Any]]:

@@ -123,7 +123,7 @@ def test_run_many_keeps_order_reports_errors_per_query_and_caps_parallelism():
     mdxs = [f"SELECT q{i}" for i in range(7)] + ["SELECT BOOM"]
     out = run_many(ex, mdxs, max_parallel=3)
     assert [r["mdx"] for r in out] == mdxs
-    assert out[0]["cells"] == [{"members": ["0"], "unames": ["[U]"], "value": 1.0}]
+    assert out[0]["cells"] == [{"members": ["0"], "unames": ["[U]"], "value": 1.0, "formatted": None}]
     assert out[-1] == {"mdx": "SELECT BOOM", "error": "UnsafeMdxError: nope"}
     assert ex.peak <= 3
 

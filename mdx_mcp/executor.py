@@ -66,12 +66,14 @@ class Cell:
     slicer/WHERE axis is never included) that this cell's coordinates resolve to.
     ``value`` mirrors the scalar ``run`` contract: ``None`` for an empty/non-numeric cell.
     ``unames`` holds the members' unique names in the same order, so a result can be fed
-    into the next query (captions are not unique; unique names are).
+    into the next query (captions are not unique; unique names are). ``formatted`` is the
+    cube's formatted value (e.g. "$1,234.50"), or the raw text of a non-numeric cell.
     """
 
     members: tuple[str, ...]
     value: Optional[float]
     unames: tuple[str, ...] = field(default=(), compare=False)
+    formatted: Optional[str] = field(default=None, compare=False)
 
 
 @runtime_checkable
@@ -109,12 +111,15 @@ class XMLAExecutor:
             self._scope(mdx)
         return mdx
 
-    def run(self, mdx: str) -> Optional[float]:
-        return self._client.execute(self._guard(mdx))
+    def run(self, mdx: str, timeout_s: Optional[int] = None) -> Optional[float]:
+        mdx = self._guard(mdx)
+        return self._client.execute(mdx, timeout_s) if timeout_s else self._client.execute(mdx)
 
-    def run_cells(self, mdx: str) -> list[Cell]:
-        return self._client.execute_cells(self._guard(mdx))
+    def run_cells(self, mdx: str, timeout_s: Optional[int] = None) -> list[Cell]:
+        mdx = self._guard(mdx)
+        return self._client.execute_cells(mdx, timeout_s) if timeout_s else self._client.execute_cells(mdx)
 
-    def run_axes(self, mdx: str) -> list:
+    def run_axes(self, mdx: str, timeout_s: Optional[int] = None) -> list:
         """Member lists: non-slicer axes as (unique_name, caption) tuples."""
-        return self._client.execute_axes(self._guard(mdx))
+        mdx = self._guard(mdx)
+        return self._client.execute_axes(mdx, timeout_s) if timeout_s else self._client.execute_axes(mdx)

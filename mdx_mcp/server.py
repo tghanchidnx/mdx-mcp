@@ -8,7 +8,8 @@ Configuration (env):
   MDX_MCP_PASSWORD   basic-auth password (or *_PASSWORD_FILE)    (optional)
   MDX_MCP_K          candidates per question (default 3)
   MDX_MCP_EFFECTIVE_USER   run as this user's cube security (EffectiveUserName)  (optional)
-  MDX_MCP_COMMAND_TIMEOUT  server-side command timeout, seconds                   (optional)
+  MDX_MCP_COMMAND_TIMEOUT  default server-side timeout per query, seconds (default 60)
+  MDX_MCP_MAX_TIMEOUT      most a caller may ask for with timeout_s (default 600)
   MDX_MCP_MAX_CONCURRENCY  overlapping XMLA requests per endpoint (default 4)
   ANTHROPIC_API_KEY  for the default Claude producer (only read when mdx_ask/mdx_explain run)
 """
@@ -18,7 +19,8 @@ import os
 from functools import lru_cache
 from typing import Optional
 
-from .batch import run_many
+from ._xmla import QueryTimeout
+from .batch import cells_to_dicts, run_many
 from .executor import XMLAExecutor, safe_mdx
 from .introspect import CubeIntrospector, render_structure
 from .knowledge import check_names, render_knowledge
@@ -52,6 +54,8 @@ def _conf() -> dict:
         opts["effective_user"] = os.environ["MDX_MCP_EFFECTIVE_USER"]
     if os.environ.get("MDX_MCP_COMMAND_TIMEOUT"):
         opts["command_timeout"] = int(os.environ["MDX_MCP_COMMAND_TIMEOUT"])
+    if os.environ.get("MDX_MCP_MAX_TIMEOUT"):
+        opts["max_timeout"] = int(os.environ["MDX_MCP_MAX_TIMEOUT"])
     if os.environ.get("MDX_MCP_MAX_CONCURRENCY"):
         opts["max_concurrency"] = int(os.environ["MDX_MCP_MAX_CONCURRENCY"])
     return {"endpoint": ep, "catalog": cat, "cube": cube,
@@ -139,12 +143,22 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         answer = verifier.verify(candidates, make_executor())
         return answer.to_dict()
 
+    def _timed(call, *, timeout_s):
+        """Run ``call``; pass timeout_s only when given; a timeout becomes a clear reply."""
+        try:
+            return call(timeout_s=timeout_s) if timeout_s else call()
+        except QueryTimeout as exc:
+            return exc.to_reply()
+
     @mcp.tool()
-    def mdx_run(mdx: str) -> dict:
-        """Execute a provided MDX query (read-only; SELECT/WITH only) and return the cell value."""
+    def mdx_run(mdx: str, timeout_s: Optional[int] = None) -> dict:
+        """Execute a provided MDX query (read-only; SELECT/WITH only) and return the cell value.
+        ``timeout_s`` (default 60) is enforced by the server; on timeout the reply has
+        status "timeout" and a suggested_timeout_s to retry with."""
         guarded = safe_mdx(mdx)  # raises UnsafeMdxError on a write/batch — surfaced to the client
-        value = make_executor().run(guarded)
-        return {"mdx": guarded, "value": value}
+        ex = make_executor()
+        out = _timed(lambda **kw: ex.run(guarded, **kw), timeout_s=timeout_s)
+        return out if isinstance(out, dict) else {"mdx": guarded, "value": out}
 
     @mcp.tool()
     def mdx_explain(mdx: str) -> str:
@@ -179,26 +193,35 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     def mdx_members(level: str, search: Optional[str] = None, top: int = 50) -> dict:
         """Quick read: members of a level ([Dim].[Hier].[Level]), optionally only those whose
         caption contains ``search``. Bounded (top, max 500). Use it to find exact unique names."""
-        return {"members": Probe(make_executor(), _cube_name()).members(level, search=search, top=top)}
+        try:
+            return {"members": Probe(make_executor(), _cube_name()).members(level, search=search, top=top)}
+        except QueryTimeout as exc:
+            return exc.to_reply()
 
     @mcp.tool()
     def mdx_latest(level: str, measure: str, where: Optional[list[str]] = None) -> Optional[dict]:
         """Quick read: the last member of ``level`` (hierarchy order) with data for ``measure``
         under the ``where`` member unique names, with its value. None when nothing has data."""
-        return Probe(make_executor(), _cube_name()).latest_nonempty(level, measure, where=where or [])
+        try:
+            return Probe(make_executor(), _cube_name()).latest_nonempty(level, measure, where=where or [])
+        except QueryTimeout as exc:
+            return exc.to_reply()
 
     @mcp.tool()
-    def mdx_run_cells(mdx: str) -> dict:
-        """Execute read-only MDX and return EVERY cell (captions, unique names, value). Not cut."""
-        cells = make_executor().run_cells(mdx)
-        return {"mdx": mdx, "cells": [{"members": list(c.members), "unames": list(c.unames),
-                                       "value": c.value} for c in cells]}
+    def mdx_run_cells(mdx: str, timeout_s: Optional[int] = None) -> dict:
+        """Execute read-only MDX and return EVERY cell (captions, unique names, value,
+        formatted value). Not cut. ``timeout_s`` (default 60) is enforced by the server; on
+        timeout the reply has status "timeout" and a suggested_timeout_s to retry with."""
+        ex = make_executor()
+        out = _timed(lambda **kw: ex.run_cells(mdx, **kw), timeout_s=timeout_s)
+        return out if isinstance(out, dict) else {"mdx": mdx, "cells": cells_to_dicts(out)}
 
     @mcp.tool()
-    def mdx_run_many(mdxs: list[str]) -> dict:
+    def mdx_run_many(mdxs: list[str], timeout_s: Optional[int] = None) -> dict:
         """Execute several read-only MDX queries (at most 4 at once); results in input order,
-        each with its full cells or its own error."""
-        return {"results": run_many(make_executor(), mdxs)}
+        each with its full cells, its own error, or status "timeout" with a suggested
+        timeout_s. ``timeout_s`` applies to each query."""
+        return {"results": run_many(make_executor(), mdxs, timeout_s=timeout_s)}
 
     return mcp
 
