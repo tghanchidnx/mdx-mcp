@@ -7,8 +7,8 @@ An optional ADOMD backend (Windows/.NET) can be added by implementing the same P
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
-from typing import Optional, Protocol, runtime_checkable
+from dataclasses import dataclass, field
+from typing import Callable, Optional, Protocol, runtime_checkable
 
 from ._xmla import XMLAClient
 
@@ -23,6 +23,10 @@ _COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*|--[^\n]*", re.DOTALL)
 # (e.g. [Drop-off Rate], [Update Log]) don't false-trip the denylist / statement split.
 _BRACKET = re.compile(r"\[[^\]]*\]")
 _STRING = re.compile(r"'[^']*'|\"[^\"]*\"")
+
+
+class ScopeError(PermissionError):
+    """Raised by a scope hook when MDX reaches outside what the caller may read."""
 
 
 class UnsafeMdxError(ValueError):
@@ -61,10 +65,13 @@ class Cell:
     ``members`` is the tuple of member captions (Axis0 first, then Axis1, ...; the
     slicer/WHERE axis is never included) that this cell's coordinates resolve to.
     ``value`` mirrors the scalar ``run`` contract: ``None`` for an empty/non-numeric cell.
+    ``unames`` holds the members' unique names in the same order, so a result can be fed
+    into the next query (captions are not unique; unique names are).
     """
 
     members: tuple[str, ...]
     value: Optional[float]
+    unames: tuple[str, ...] = field(default=(), compare=False)
 
 
 @runtime_checkable
@@ -80,15 +87,34 @@ class MdxExecutor(Protocol):
 
 
 class XMLAExecutor:
-    """Cross-platform MDX executor over XMLA/SOAP. Guards every statement with ``safe_mdx``."""
+    """Cross-platform MDX executor over XMLA/SOAP. Guards every statement with ``safe_mdx``.
+
+    ``scope`` is an optional hook ``scope(mdx) -> None`` that raises (e.g. ``ScopeError``)
+    when the MDX reaches outside what this caller may read. It runs on EVERY statement,
+    after ``safe_mdx`` and before the cube is contacted, so no caller can skip it.
+    Extra keyword options (``effective_user``, ``command_timeout``, ``max_concurrency``)
+    pass through to :class:`XMLAClient`.
+    """
 
     def __init__(self, endpoint: str, catalog: str, *, username: Optional[str] = None,
-                 password: Optional[str] = None, timeout: float = 30.0) -> None:
+                 password: Optional[str] = None, timeout: float = 30.0,
+                 scope: Optional[Callable[[str], None]] = None, **client_options) -> None:
         self._client = XMLAClient(endpoint, catalog, username=username, password=password,
-                                  timeout=timeout)
+                                  timeout=timeout, **client_options)
+        self._scope = scope
+
+    def _guard(self, mdx: str) -> str:
+        mdx = safe_mdx(mdx)
+        if self._scope is not None:
+            self._scope(mdx)
+        return mdx
 
     def run(self, mdx: str) -> Optional[float]:
-        return self._client.execute(safe_mdx(mdx))
+        return self._client.execute(self._guard(mdx))
 
     def run_cells(self, mdx: str) -> list[Cell]:
-        return self._client.execute_cells(safe_mdx(mdx))
+        return self._client.execute_cells(self._guard(mdx))
+
+    def run_axes(self, mdx: str) -> list:
+        """Member lists: non-slicer axes as (unique_name, caption) tuples."""
+        return self._client.execute_axes(self._guard(mdx))

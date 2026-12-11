@@ -36,7 +36,10 @@ export MDX_MCP_CATALOG="YourDatabase"
 export MDX_MCP_CUBE="Your Cube"
 export MDX_MCP_USER="user"           # optional (basic auth)
 export MDX_MCP_PASSWORD_FILE="/run/secrets/olap_pw"   # or MDX_MCP_PASSWORD
-export ANTHROPIC_API_KEY="sk-..."    # for the default Claude producer
+export MDX_MCP_EFFECTIVE_USER="DOMAIN\\user"  # optional: run as this user's cube security
+export MDX_MCP_COMMAND_TIMEOUT=120    # optional: server-side command timeout (seconds)
+export MDX_MCP_MAX_CONCURRENCY=4      # optional: overlapping requests per endpoint (default 4)
+export ANTHROPIC_API_KEY="sk-..."    # only for mdx_ask / mdx_explain (read tools need no LLM)
 ```
 
 ## Run
@@ -51,6 +54,18 @@ mdx-mcp        # starts the MCP server (stdio)
 | `mdx_ask` | NL question → `{ status: answer\|abstain\|clarify, value, mdx, agreement }` |
 | `mdx_run` | execute a provided MDX query (read-only) |
 | `mdx_explain` | explain an MDX query in plain language |
+| `mdx_structure` | full cube structure: measures (with group), hierarchies (shape, levels, member counts), measure-group ↔ dimension links — nothing cut |
+| `mdx_members` | quick read: members of a level, optional caption search (bounded, max 500) → exact unique names |
+| `mdx_latest` | quick read: last member of a level with data for a measure, under given slicers |
+| `mdx_run_cells` | execute read-only MDX, return every cell (captions + unique names + value) |
+| `mdx_run_many` | execute several read-only queries, at most 4 at once, each with its own result or error |
+
+**Quick reads vs answer reads.** `mdx_members` / `mdx_latest` are lookups and are bounded
+inside the MDX. `mdx_run_cells` / `mdx_run_many` are answer reads and are never cut.
+
+**Scope hook.** `build_server(scope=fn)` (or `XMLAExecutor(scope=fn)`) runs `fn(mdx)` on every
+statement after the read-only guard and before the cube is contacted; raise `ScopeError` to
+refuse. Use it for per-user data limits.
 
 Ships a **Cube-Analyst persona** ([`persona/`](persona/)) and **Claude skills**
 ([`skills/`](skills/)) that drive the flow.
