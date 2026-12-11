@@ -16,6 +16,7 @@ Most NL→MDX questions target "one number", so ``execute`` parses only the firs
 from __future__ import annotations
 
 import base64
+import threading
 import urllib.request
 from typing import Any, Optional
 from xml.etree import ElementTree as ET
@@ -30,14 +31,39 @@ class XMLAError(RuntimeError):
     """An XMLA transport/SOAP fault or unparneable response."""
 
 
+# One semaphore per endpoint, shared by every client in the process: SSAS refuses (503)
+# when too many XMLA requests overlap, so the cap belongs to the endpoint, not the client.
+_GATES: dict[str, threading.BoundedSemaphore] = {}
+_GATES_LOCK = threading.Lock()
+
+
+def _gate(endpoint: str, size: int) -> threading.BoundedSemaphore:
+    with _GATES_LOCK:
+        if endpoint not in _GATES:
+            _GATES[endpoint] = threading.BoundedSemaphore(max(1, size))
+        return _GATES[endpoint]
+
+
 class XMLAClient:
-    """A tiny SOAP XMLA client. ``endpoint`` is the msmdpump/XMLA URL; ``catalog`` the DB."""
+    """A tiny SOAP XMLA client. ``endpoint`` is the msmdpump/XMLA URL; ``catalog`` the DB.
+
+    ``effective_user`` sends ``EffectiveUserName`` (the server applies that user's cube
+    security; the connecting account must be allowed to impersonate). ``command_timeout``
+    sends the XMLA ``Timeout`` property in seconds — the SERVER stops the command, which a
+    client-side socket timeout alone never does. ``max_concurrency`` caps overlapping
+    requests per endpoint across the process (extra requests wait, they are not dropped).
+    """
 
     def __init__(self, endpoint: str, catalog: str, *, username: Optional[str] = None,
-                 password: Optional[str] = None, timeout: float = 30.0) -> None:
+                 password: Optional[str] = None, timeout: float = 30.0,
+                 effective_user: Optional[str] = None, command_timeout: Optional[int] = None,
+                 max_concurrency: int = 4) -> None:
         self.endpoint = endpoint
         self.catalog = catalog
         self.timeout = timeout
+        self.effective_user = effective_user
+        self.command_timeout = command_timeout
+        self._gate = _gate(endpoint, max_concurrency)
         self._auth = None
         if username is not None:
             raw = f"{username}:{password or ''}".encode("utf-8")
@@ -57,8 +83,9 @@ class XMLAClient:
             headers["Authorization"] = self._auth
         req = urllib.request.Request(self.endpoint, data=envelope, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read()
+            with self._gate:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = resp.read()
         except Exception as exc:  # transport failure
             raise XMLAError(f"XMLA POST to {self.endpoint} failed: {exc}") from exc
         try:
@@ -78,6 +105,10 @@ class XMLAClient:
         return root
 
     def _props(self, extra: str = "") -> str:
+        if self.effective_user:
+            extra += f"<EffectiveUserName>{_xml_escape(self.effective_user)}</EffectiveUserName>"
+        if self.command_timeout:
+            extra += f"<Timeout>{int(self.command_timeout)}</Timeout>"
         return (
             "<Properties><PropertyList>"
             f"<Catalog>{self.catalog}</Catalog>"
@@ -109,6 +140,18 @@ class XMLAClient:
         )
         root = self._post(body, "Execute")
         return parse_cells(root)
+
+    def execute_axes(self, mdx: str) -> "list":
+        """Run an MDX statement; return its non-slicer axes as (unique_name, caption) tuples.
+
+        For member lists (``SELECT {} ON 0, <set> ON 1``) — those return members but no cells.
+        """
+        body = (
+            f'<Execute xmlns="{_XMLA}">'
+            f"<Command><Statement>{_xml_escape(mdx)}</Statement></Command>"
+            f"{self._props()}</Execute>"
+        )
+        return parse_axes(self._post(body, "Execute"))
 
     def discover(self, rowset: str, restrictions: Optional[dict[str, str]] = None) -> list[dict[str, Any]]:
         """Run a Discover request for a schema rowset; return row dicts."""
@@ -170,7 +213,7 @@ def parse_cells(root: ET.Element) -> "list":
     """
     from .executor import Cell  # deferred: executor.py imports this module at load time
 
-    axes = _parse_axes(root)
+    axes = parse_axes(root)
     sizes = [len(a) for a in axes]
 
     cells: list[Cell] = []
@@ -178,14 +221,18 @@ def parse_cells(root: ET.Element) -> "list":
         ordinal_attr = cell_el.get("CellOrdinal")
         ordinal = int(ordinal_attr) if ordinal_attr is not None else position
         members: list[str] = []
+        unames: list[str] = []
         remainder = ordinal
         for axis_tuples, size in zip(axes, sizes):
             if size == 0:
                 continue
             idx = remainder % size
             remainder //= size
-            members.extend(axis_tuples[idx])
-        cells.append(Cell(members=tuple(members), value=_cell_value(cell_el)))
+            for uname, caption in axis_tuples[idx]:
+                unames.append(uname)
+                members.append(caption)
+        cells.append(Cell(members=tuple(members), value=_cell_value(cell_el),
+                          unames=tuple(unames)))
     return cells
 
 
@@ -194,8 +241,9 @@ def _iter_cell_elements(root: ET.Element) -> list[ET.Element]:
     return [el for el in root.iter() if _local(el.tag) == "Cell"]
 
 
-def _parse_axes(root: ET.Element) -> "list[list[tuple[str, ...]]]":
-    """Non-slicer ``<Axis>``es, each as an ordered list of per-tuple member captions."""
+def parse_axes(root: ET.Element) -> "list[list[tuple[tuple[str, str], ...]]]":
+    """Non-slicer ``<Axis>``es; each axis is an ordered list of tuples, and each tuple holds
+    one ``(unique_name, caption)`` pair per member."""
     axes_el = None
     for el in root.iter():
         if _local(el.tag) == "Axes":
@@ -203,27 +251,27 @@ def _parse_axes(root: ET.Element) -> "list[list[tuple[str, ...]]]":
             break
     if axes_el is None:
         return []
-    axes: list[list[tuple[str, ...]]] = []
+    axes: list = []
     for axis in axes_el:
         if _local(axis.tag) != "Axis" or axis.get("name") == "SlicerAxis":
             continue
-        tuples: list[tuple[str, ...]] = []
+        tuples: list = []
         for tuple_el in axis.iter():
             if _local(tuple_el.tag) != "Tuple":
                 continue
-            captions = []
+            pairs = []
             for member in tuple_el:
                 if _local(member.tag) != "Member":
                     continue
-                captions.append(_member_caption(member))
-            tuples.append(tuple(captions))
+                pairs.append((_member_child(member, "UName"), _member_child(member, "Caption")))
+            tuples.append(tuple(pairs))
         axes.append(tuples)
     return axes
 
 
-def _member_caption(member: ET.Element) -> str:
+def _member_child(member: ET.Element, name: str) -> str:
     for child in member:
-        if _local(child.tag) == "Caption":
+        if _local(child.tag) == name:
             return (child.text or "").strip()
     return ""
 

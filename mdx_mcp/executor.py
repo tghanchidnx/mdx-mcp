@@ -7,7 +7,7 @@ An optional ADOMD backend (Windows/.NET) can be added by implementing the same P
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Protocol, runtime_checkable
 
 from ._xmla import XMLAClient
@@ -61,10 +61,13 @@ class Cell:
     ``members`` is the tuple of member captions (Axis0 first, then Axis1, ...; the
     slicer/WHERE axis is never included) that this cell's coordinates resolve to.
     ``value`` mirrors the scalar ``run`` contract: ``None`` for an empty/non-numeric cell.
+    ``unames`` holds the members' unique names in the same order, so a result can be fed
+    into the next query (captions are not unique; unique names are).
     """
 
     members: tuple[str, ...]
     value: Optional[float]
+    unames: tuple[str, ...] = field(default=(), compare=False)
 
 
 @runtime_checkable
