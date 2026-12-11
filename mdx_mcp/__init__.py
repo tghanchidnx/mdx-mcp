@@ -4,17 +4,20 @@ Open-core: this package is the standalone engine (introspect → produce → exe
 exposed over MCP. The three seams — :class:`LLMClient`, :class:`MdxExecutor`, :class:`Verifier`
 — let a private trust layer plug in without forking. Apache-2.0.
 """
-from .executor import Cell, MdxExecutor, UnsafeMdxError, XMLAExecutor, safe_mdx
-from .introspect import CubeIntrospector, render_skills
+from .batch import run_many
+from .executor import Cell, MdxExecutor, ScopeError, UnsafeMdxError, XMLAExecutor, safe_mdx
+from .introspect import CubeIntrospector, build_structure, render_skills, render_structure
 from .llm import ClaudeClient, LLMClient
+from .probe import Probe
 from .producer import MdxProducer, extract_mdx
 from .verify import Answer, SelfConsistencyVerifier, Verifier
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
-    "MdxExecutor", "XMLAExecutor", "Cell", "safe_mdx", "UnsafeMdxError",
-    "CubeIntrospector", "render_skills",
+    "MdxExecutor", "XMLAExecutor", "Cell", "safe_mdx", "UnsafeMdxError", "ScopeError",
+    "CubeIntrospector", "render_skills", "build_structure", "render_structure",
+    "Probe", "run_many",
     "LLMClient", "ClaudeClient",
     "MdxProducer", "extract_mdx",
     "Verifier", "SelfConsistencyVerifier", "Answer",
