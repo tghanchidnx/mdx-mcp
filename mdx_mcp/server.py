@@ -198,7 +198,8 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     def mdx_run(mdx: str, timeout_s: Optional[int] = None) -> dict:
         """Execute a provided MDX query (read-only; SELECT/WITH only) and return the cell value.
         ``timeout_s`` (default 60) is enforced by the server; on timeout the reply has
-        status "timeout" and a suggested_timeout_s to retry with."""
+        status "timeout" and a suggested_timeout_s to retry with; a connection timeout is
+        "timeout_unconfirmed" (the query may still run) and suggests no retry."""
         guarded = safe_mdx(mdx)  # raises UnsafeMdxError on a write/batch — surfaced to the client
         ex = make_executor()
         out = _timed(lambda **kw: ex.run(guarded, **kw), timeout_s=timeout_s)
@@ -261,7 +262,8 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
     def mdx_run_cells(mdx: str, timeout_s: Optional[int] = None) -> dict:
         """Execute read-only MDX and return EVERY cell (captions, unique names, value,
         formatted value). Not cut. ``timeout_s`` (default 60) is enforced by the server; on
-        timeout the reply has status "timeout" and a suggested_timeout_s to retry with."""
+        timeout the reply has status "timeout" and a suggested_timeout_s to retry with; a connection timeout is
+        "timeout_unconfirmed" (the query may still run) and suggests no retry."""
         ex = make_executor()
         out = _timed(lambda **kw: ex.run_cells(mdx, **kw), timeout_s=timeout_s)
         return out if isinstance(out, dict) else {"mdx": mdx, "cells": cells_to_dicts(out)}

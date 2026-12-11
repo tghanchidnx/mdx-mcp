@@ -129,3 +129,49 @@ def test_unbracketed_with_member_definitions_are_accepted():
     from mdx_mcp.knowledge import check_names
     q = "WITH MEMBER Measures.Twice AS [Measures].[Value] * 2 SELECT [Measures].[Twice] ON 0 FROM [C]"
     assert check_names(q, GOOD) == []
+
+
+# -- Opus review of 78e401e ------------------------------------------------------------
+def test_structure_read_asks_for_hidden_items_too():
+    from mdx_mcp.introspect import CubeIntrospector
+
+    class FakeClient:
+        calls = {}
+
+        def discover(self, rowset, restr):
+            self.calls[rowset] = dict(restr)
+            return []
+    c = FakeClient()
+    CubeIntrospector("http://x/y", "Cat", "C", client=c).structure()
+    assert c.calls["MDSCHEMA_MEASURES"]["MEASURE_VISIBILITY"] == "3"
+    assert c.calls["MDSCHEMA_HIERARCHIES"]["HIERARCHY_VISIBILITY"] == "3"
+    assert c.calls["MDSCHEMA_DIMENSIONS"]["DIMENSION_VISIBILITY"] == "3"
+
+
+def test_apostrophes_inside_bracketed_names_do_not_break_the_check():
+    from mdx_mcp.knowledge import check_names
+    S = {"measures": [{"unique_name": "[Measures].[Owner's Net]"}],
+         "hierarchies": [{"unique_name": "[Product].[Product]"}],
+         "dimensions": [{"unique_name": "[Product]"}]}
+    q = "SELECT {[Measures].[Owner's Net]} ON 0, [Product].[Product].[O'Brien Co].Children ON 1 FROM [C]"
+    assert check_names(q, S) == []
+
+
+def test_comment_markers_inside_a_bracketed_name_do_not_hide_the_rest():
+    from mdx_mcp.knowledge import check_names
+    S = {"measures": [{"unique_name": "[Measures].[V]"}], "hierarchies": [{"unique_name": "[A//B].[H]"}],
+         "dimensions": [{"unique_name": "[A//B]"}]}
+    q = "SELECT [Measures].[V] ON 0, {[A//B].[H].[x], [Bogus].[Hier].[X]} ON 1 FROM [C]"
+    assert check_names(q, S) == ["unknown hierarchy [Bogus].[Hier]"]
+
+
+def test_with_set_names_and_cube_qualified_measures_are_accepted():
+    from mdx_mcp.knowledge import check_names
+    q = "WITH SET [Date].[Recent] AS {[Date].[Month].Members} SELECT [Measures].[Value] ON 0, [Date].[Recent] ON 1 FROM [C]"
+    assert check_names(q, GOOD) == []
+    assert check_names("SELECT [C].[Measures].[Value] ON 0 FROM [C]", GOOD, cube="C") == []
+
+
+def test_a_confirmed_timeout_with_apostrophes_in_the_prose_is_still_a_timeout():
+    assert xm._TIMEOUT_TEXT.search(xm._NAMES.sub(
+        " ", "The session's query was cancelled because of the server's settings"))

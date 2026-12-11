@@ -76,12 +76,22 @@ def render_knowledge(items: list[KnowledgeItem]) -> str:
 
 # -- name check ---------------------------------------------------------------------
 
-_STRING = re.compile(r"'[^']*'|\"[^\"]*\"")
-_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*|--[^\n]*", re.DOTALL)
+_BRACKET = r"\[(?:[^\]]|\]\])*\]"
+# ONE left-to-right pass: a bracketed name is kept whole (an apostrophe or '//' inside a name is
+# part of the name), a string becomes '' and a comment a space.
+_MASK = re.compile(r"(" + _BRACKET + r")|'[^']*'|\"[^\"]*\"|/\*.*?\*/|//[^\n]*|--[^\n]*", re.DOTALL)
+
+
+def _mask(mdx: str) -> str:
+    def sub(m):
+        if m.group(1) is not None:
+            return m.group(1)
+        return " " if m.group(0)[:2] in ("/*", "//", "--") else "''"
+    return _MASK.sub(sub, mdx or "")
 _CHAIN = re.compile(r"\[(?:[^\]]|\]\])*\](?:\.&?\[(?:[^\]]|\]\])*\])*")
 _PART = re.compile(r"&?\[(?:[^\]]|\]\])*\]")
 _NAME_PART = r"(?:\[(?:[^\]]|\]\])*\]|\w+)"
-_WITH_MEMBER = re.compile(r"\bMEMBER\s+(" + _NAME_PART + r"(?:\." + _NAME_PART + r")*)", re.IGNORECASE)
+_WITH_MEMBER = re.compile(r"\b(?:MEMBER|SET)\s+(" + _NAME_PART + r"(?:\." + _NAME_PART + r")*)", re.IGNORECASE)
 
 
 def _bracketed(name: str) -> str:
@@ -90,7 +100,7 @@ def _bracketed(name: str) -> str:
                     for p in re.findall(_NAME_PART, name)).lower()
 
 
-def check_names(mdx: str, structure: dict) -> list[str]:
+def check_names(mdx: str, structure: dict, cube: Optional[str] = None) -> list[str]:
     """Names in ``mdx`` that the cube does not have — checked BEFORE the cube is asked.
 
     Checks measures and hierarchies (the names a model most often invents). Member keys
@@ -99,7 +109,8 @@ def check_names(mdx: str, structure: dict) -> list[str]:
     first whether the structure is complete (:func:`structure_gaps`); this function compares
     against exactly what it is given.
     """
-    text = _COMMENT.sub(" ", _STRING.sub("''", mdx or ""))
+    text = _mask(mdx)
+    cube = (cube or structure.get("cube") or "").lower()
     measures = {m["unique_name"].lower() for m in structure.get("measures", [])}
     hiers = {h["unique_name"].lower() for h in structure.get("hierarchies", [])}
     dims = {d["unique_name"].lower() for d in structure.get("dimensions", [])}
@@ -108,6 +119,8 @@ def check_names(mdx: str, structure: dict) -> list[str]:
     seen: set[str] = set()
     for chain in _CHAIN.findall(text):
         parts = _PART.findall(chain)
+        if len(parts) > 2 and cube and parts[0].lower() == f"[{cube}]":
+            parts = parts[1:]          # cube-qualified: [Cube].[Measures].[X]
         if len(parts) < 2:
             continue  # cube name, a named set, or a bare dimension
         head = ".".join(parts[:2]).lower()

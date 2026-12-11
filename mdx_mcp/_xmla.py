@@ -77,7 +77,7 @@ class QueryTimeout(XMLAError):
 
 # How SSAS words a timeout/cancel in-band. Only read as a timeout because we always send one.
 # Names in the error echo the query ([Measures].[Timeout Count]); only the prose may say 'timeout'.
-_NAMES = re.compile(r"\[(?:[^\]]|\]\])*\]|'[^']*'|\"[^\"]*\"")
+_NAMES = re.compile(r"\[(?:[^\]]|\]\])*\]")
 _TIMEOUT_TEXT = re.compile(r"time-?\s?out|timed out|time limit|cancell?ed", re.IGNORECASE)
 # The socket waits this much longer than the server's limit, so the server stops first and
 # its own error comes back (a client that hangs up first leaves the cube still running).
