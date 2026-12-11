@@ -7,7 +7,10 @@ Configuration (env):
   MDX_MCP_USER       basic-auth user                             (optional)
   MDX_MCP_PASSWORD   basic-auth password (or *_PASSWORD_FILE)    (optional)
   MDX_MCP_K          candidates per question (default 3)
-  ANTHROPIC_API_KEY  for the default Claude producer
+  MDX_MCP_EFFECTIVE_USER   run as this user's cube security (EffectiveUserName)  (optional)
+  MDX_MCP_COMMAND_TIMEOUT  server-side command timeout, seconds                   (optional)
+  MDX_MCP_MAX_CONCURRENCY  overlapping XMLA requests per endpoint (default 4)
+  ANTHROPIC_API_KEY  for the default Claude producer (only read when mdx_ask/mdx_explain run)
 """
 from __future__ import annotations
 
@@ -15,9 +18,11 @@ import os
 from functools import lru_cache
 from typing import Optional
 
+from .batch import run_many
 from .executor import XMLAExecutor, safe_mdx
-from .introspect import CubeIntrospector
+from .introspect import CubeIntrospector, render_structure
 from .llm import ClaudeClient
+from .probe import Probe
 from .producer import MdxProducer
 from .verify import SelfConsistencyVerifier
 
@@ -41,19 +46,28 @@ def _conf() -> dict:
                               ("MDX_MCP_CUBE", cube)) if not v]
     if missing:
         raise RuntimeError(f"missing required config: {', '.join(missing)}")
+    opts: dict = {}
+    if os.environ.get("MDX_MCP_EFFECTIVE_USER"):
+        opts["effective_user"] = os.environ["MDX_MCP_EFFECTIVE_USER"]
+    if os.environ.get("MDX_MCP_COMMAND_TIMEOUT"):
+        opts["command_timeout"] = int(os.environ["MDX_MCP_COMMAND_TIMEOUT"])
+    if os.environ.get("MDX_MCP_MAX_CONCURRENCY"):
+        opts["max_concurrency"] = int(os.environ["MDX_MCP_MAX_CONCURRENCY"])
     return {"endpoint": ep, "catalog": cat, "cube": cube,
-            "username": os.environ.get("MDX_MCP_USER"), "password": _password()}
+            "username": os.environ.get("MDX_MCP_USER"), "password": _password(),
+            "client_options": opts}
 
 
-def _executor() -> XMLAExecutor:
+def _executor(scope=None) -> XMLAExecutor:
     c = _conf()
-    return XMLAExecutor(c["endpoint"], c["catalog"], username=c["username"], password=c["password"])
+    return XMLAExecutor(c["endpoint"], c["catalog"], username=c["username"],
+                        password=c["password"], scope=scope, **c["client_options"])
 
 
 def _introspector() -> CubeIntrospector:
     c = _conf()
     return CubeIntrospector(c["endpoint"], c["catalog"], c["cube"],
-                            username=c["username"], password=c["password"])
+                            username=c["username"], password=c["password"], **c["client_options"])
 
 
 @lru_cache(maxsize=1)
@@ -61,22 +75,46 @@ def _cube_skills() -> str:
     return _introspector().skills()
 
 
-def build_server(*, llm=None, producer=None, verifier=None, executor_factory=None):
+@lru_cache(maxsize=1)
+def _cube_structure() -> dict:
+    return _introspector().structure()
+
+
+def _cube_name() -> str:
+    name = os.environ.get("MDX_MCP_CUBE")
+    if not name:
+        raise RuntimeError("missing required config: MDX_MCP_CUBE")
+    return name
+
+
+def build_server(*, llm=None, producer=None, verifier=None, executor_factory=None, scope=None):
     """Construct the FastMCP server with the four read-only tools.
 
     The three open-core seams are injectable so a private trust layer plugs in WITHOUT
     forking: pass ``verifier=`` (e.g. a calibrated gate), ``llm=`` (any provider),
     ``producer=``, or ``executor_factory=`` (e.g. a Windows ADOMD backend). Each defaults to
     the OSS implementation. ``executor_factory() -> MdxExecutor`` is a callable so a fresh,
-    correctly-configured executor is built per request.
+    correctly-configured executor is built per request. ``scope(mdx)`` is handed to the
+    default executor and runs on every statement (a custom ``executor_factory`` owns its own).
+    The LLM is built only when ``mdx_ask`` / ``mdx_explain`` first runs, so the read tools
+    work with no LLM configured at all.
     """
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP("mdx-mcp")
-    llm = llm or ClaudeClient()
-    producer = producer or MdxProducer(llm)
     verifier = verifier or SelfConsistencyVerifier()
-    make_executor = executor_factory or _executor
+    make_executor = executor_factory or (lambda: _executor(scope))
+    lazy: dict = {"llm": llm, "producer": producer}
+
+    def _llm():
+        if lazy["llm"] is None:
+            lazy["llm"] = ClaudeClient()
+        return lazy["llm"]
+
+    def _producer():
+        if lazy["producer"] is None:
+            lazy["producer"] = MdxProducer(_llm())
+        return lazy["producer"]
 
     @mcp.tool()
     def mdx_introspect() -> str:
@@ -93,7 +131,7 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         """
         if k is None:
             k = int(os.environ.get("MDX_MCP_K", "3"))
-        candidates = producer.candidates(question, _cube_skills(), k=k)
+        candidates = _producer().candidates(question, _cube_skills(), k=k)
         answer = verifier.verify(candidates, make_executor())
         return answer.to_dict()
 
@@ -109,7 +147,40 @@ def build_server(*, llm=None, producer=None, verifier=None, executor_factory=Non
         """Explain a given MDX query in plain language (what it measures, slices, and returns)."""
         prompt = ("Explain this MDX query in 3-4 plain sentences — the measure, the slice/context, "
                   "and what single value it returns:\n\n" + mdx)
-        return llm.complete(prompt)
+        return _llm().complete(prompt)
+
+    @mcp.tool()
+    def mdx_structure() -> dict:
+        """The cube's full structure: every measure (with group), hierarchy (shape, levels,
+        member counts) and which dimensions each measure group can be sliced by. Also
+        returns the same as a text block under ``text``. Nothing is cut."""
+        s = _cube_structure()
+        return {**s, "text": render_structure(s)}
+
+    @mcp.tool()
+    def mdx_members(level: str, search: Optional[str] = None, top: int = 50) -> dict:
+        """Quick read: members of a level ([Dim].[Hier].[Level]), optionally only those whose
+        caption contains ``search``. Bounded (top, max 500). Use it to find exact unique names."""
+        return {"members": Probe(make_executor(), _cube_name()).members(level, search=search, top=top)}
+
+    @mcp.tool()
+    def mdx_latest(level: str, measure: str, where: Optional[list[str]] = None) -> Optional[dict]:
+        """Quick read: the last member of ``level`` (hierarchy order) with data for ``measure``
+        under the ``where`` member unique names, with its value. None when nothing has data."""
+        return Probe(make_executor(), _cube_name()).latest_nonempty(level, measure, where=where or [])
+
+    @mcp.tool()
+    def mdx_run_cells(mdx: str) -> dict:
+        """Execute read-only MDX and return EVERY cell (captions, unique names, value). Not cut."""
+        cells = make_executor().run_cells(mdx)
+        return {"mdx": mdx, "cells": [{"members": list(c.members), "unames": list(c.unames),
+                                       "value": c.value} for c in cells]}
+
+    @mcp.tool()
+    def mdx_run_many(mdxs: list[str]) -> dict:
+        """Execute several read-only MDX queries (at most 4 at once); results in input order,
+        each with its full cells or its own error."""
+        return {"results": run_many(make_executor(), mdxs)}
 
     return mcp
 
