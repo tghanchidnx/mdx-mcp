@@ -36,6 +36,16 @@ def _respond(spec: dict, body: str) -> str:
     for a, b in (("&lt;", "<"), ("&gt;", ">"), ("&quot;", '"'), ("&amp;", "&")):
         mdx = mdx.replace(a, b)
 
+    # Like SSAS: a query that needs longer than the Timeout it was sent is stopped and the
+    # server reports it in-band. A query "needs" spec["slow"][marker] seconds when it
+    # contains that marker.
+    sent = re.search(r"<Timeout>(\d+)</Timeout>", body)
+    for marker, needs_s in spec.get("slow", {}).items():
+        if marker in mdx and sent and int(sent.group(1)) < needs_s:
+            return _wrap("Execute", _MDD, '<Messages><Error ErrorCode="-1055129598" Description='
+                                          '"The operation has been cancelled because the time-out '
+                                          'period expired."/></Messages>')
+
     m = re.search(r"TAIL\(NONEMPTY\((\[.*?\])\.MEMBERS, \{(\[.*?\])\}\), 1\)", mdx)
     if m:
         level, measure = m.groups()
@@ -61,8 +71,9 @@ def _respond(spec: dict, body: str) -> str:
                                       f'name="Axis1"><Tuples>{tuples}</Tuples></Axis></Axes>'
                                       f'<CellData/>')
 
+    on_cols = re.search(r"SELECT \{(\[Measures\]\.\[[^\]]+\])\} ON 0", mdx)
     for measure, value in spec["totals"].items():
-        if measure in mdx:
+        if (on_cols and on_cols.group(1) == measure) or (not on_cols and measure in mdx):
             return _wrap("Execute", _MDD, f'<Axes><Axis name="Axis0"><Tuples>{_member(measure, measure)}'
                                           f'</Tuples></Axis></Axes><CellData><Cell CellOrdinal="0">'
                                           f'<Value>{value}</Value></Cell></CellData>')

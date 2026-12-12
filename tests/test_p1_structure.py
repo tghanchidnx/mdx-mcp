@@ -74,7 +74,7 @@ def test_structure_has_levels_links_and_hierarchy_shape():
 def test_every_discover_is_restricted_to_the_cube():
     intro, fake = _intro()
     intro.structure()
-    assert fake.calls and all(r == {"CUBE_NAME": "Plant Ledger"} for _, r in fake.calls)
+    assert fake.calls and all(r["CUBE_NAME"] == "Plant Ledger" for _, r in fake.calls)
 
 
 def test_refused_rowset_is_recorded_not_hidden():

@@ -91,11 +91,12 @@ def test_effective_user_and_server_timeout_are_sent(monkeypatch):
     assert "<Timeout>120</Timeout>" in rec.bodies[0]
 
 
-def test_no_identity_or_timeout_props_by_default(monkeypatch):
+def test_no_identity_and_the_default_server_timeout_by_default(monkeypatch):
+    # a server-side Timeout is ALWAYS sent (default 60s) so the cube never runs unbounded
     rec = _Recorder(_TWO_AXIS)
     monkeypatch.setattr(xm.urllib.request, "urlopen", rec)
     XMLAClient("http://h/x", "Cat").execute_cells("SELECT 1 ON 0 FROM [C]")
-    assert "EffectiveUserName" not in rec.bodies[0] and "<Timeout>" not in rec.bodies[0]
+    assert "EffectiveUserName" not in rec.bodies[0] and "<Timeout>60</Timeout>" in rec.bodies[0]
 
 
 def test_concurrency_is_capped_per_endpoint(monkeypatch):
