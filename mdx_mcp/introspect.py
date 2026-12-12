@@ -45,16 +45,18 @@ class CubeIntrospector:
         restr = {"CUBE_NAME": self.cube}
         unavailable: list[str] = []
 
-        def read(rowset: str) -> list[dict]:
+        def read(rowset: str, extra: Optional[dict] = None) -> list[dict]:
             try:
-                return self._client.discover(rowset, restr)
+                return self._client.discover(rowset, {**restr, **(extra or {})})
             except XMLAError:
                 unavailable.append(rowset)
                 return []
 
-        measures = read("MDSCHEMA_MEASURES")
-        dims = read("MDSCHEMA_DIMENSIONS")
-        hiers = read("MDSCHEMA_HIERARCHIES")
+        # 3 = visible AND hidden: a query may legitimately name a hidden member, and the name check
+        # must not refuse it (the schema reads return only visible items by default)
+        measures = read("MDSCHEMA_MEASURES", {"MEASURE_VISIBILITY": "3"})
+        dims = read("MDSCHEMA_DIMENSIONS", {"DIMENSION_VISIBILITY": "3"})
+        hiers = read("MDSCHEMA_HIERARCHIES", {"HIERARCHY_VISIBILITY": "3"})
         levels = read("MDSCHEMA_LEVELS")
         links = read("MDSCHEMA_MEASUREGROUP_DIMENSIONS")
         return build_structure(self.cube, measures, dims, hiers, levels, links, unavailable)

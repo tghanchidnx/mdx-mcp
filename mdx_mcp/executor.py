@@ -33,6 +33,11 @@ class UnsafeMdxError(ValueError):
     """Raised when an MDX statement is not a single read-only SELECT/WITH query."""
 
 
+class NameCheckError(UnsafeMdxError):
+    """The query names a measure/hierarchy the cube does not have, or the names could not be
+    checked at all. A failed candidate for the verifier, never a crash."""
+
+
 def safe_mdx(mdx: str) -> str:
     """Return the MDX if it is a SINGLE read-only query, else raise ``UnsafeMdxError``.
 
@@ -66,12 +71,14 @@ class Cell:
     slicer/WHERE axis is never included) that this cell's coordinates resolve to.
     ``value`` mirrors the scalar ``run`` contract: ``None`` for an empty/non-numeric cell.
     ``unames`` holds the members' unique names in the same order, so a result can be fed
-    into the next query (captions are not unique; unique names are).
+    into the next query (captions are not unique; unique names are). ``formatted`` is the
+    cube's formatted value (e.g. "$1,234.50"), or the raw text of a non-numeric cell.
     """
 
     members: tuple[str, ...]
     value: Optional[float]
     unames: tuple[str, ...] = field(default=(), compare=False)
+    formatted: Optional[str] = field(default=None, compare=False)
 
 
 @runtime_checkable
@@ -91,30 +98,39 @@ class XMLAExecutor:
 
     ``scope`` is an optional hook ``scope(mdx) -> None`` that raises (e.g. ``ScopeError``)
     when the MDX reaches outside what this caller may read. It runs on EVERY statement,
-    after ``safe_mdx`` and before the cube is contacted, so no caller can skip it.
+    after ``safe_mdx`` and before the cube is contacted, so no caller can skip it. ``names`` is
+    the same kind of hook for the name check (``names(mdx)`` raises :class:`NameCheckError`);
+    it runs after ``scope``.
     Extra keyword options (``effective_user``, ``command_timeout``, ``max_concurrency``)
     pass through to :class:`XMLAClient`.
     """
 
     def __init__(self, endpoint: str, catalog: str, *, username: Optional[str] = None,
                  password: Optional[str] = None, timeout: float = 30.0,
-                 scope: Optional[Callable[[str], None]] = None, **client_options) -> None:
+                 scope: Optional[Callable[[str], None]] = None,
+                 names: Optional[Callable[[str], None]] = None, **client_options) -> None:
         self._client = XMLAClient(endpoint, catalog, username=username, password=password,
                                   timeout=timeout, **client_options)
         self._scope = scope
+        self._names = names
 
     def _guard(self, mdx: str) -> str:
         mdx = safe_mdx(mdx)
         if self._scope is not None:
             self._scope(mdx)
+        if self._names is not None:     # last, so a scope refusal never costs a schema read
+            self._names(mdx)
         return mdx
 
-    def run(self, mdx: str) -> Optional[float]:
-        return self._client.execute(self._guard(mdx))
+    def run(self, mdx: str, timeout_s: Optional[int] = None) -> Optional[float]:
+        mdx = self._guard(mdx)
+        return self._client.execute(mdx, timeout_s) if timeout_s else self._client.execute(mdx)
 
-    def run_cells(self, mdx: str) -> list[Cell]:
-        return self._client.execute_cells(self._guard(mdx))
+    def run_cells(self, mdx: str, timeout_s: Optional[int] = None) -> list[Cell]:
+        mdx = self._guard(mdx)
+        return self._client.execute_cells(mdx, timeout_s) if timeout_s else self._client.execute_cells(mdx)
 
-    def run_axes(self, mdx: str) -> list:
+    def run_axes(self, mdx: str, timeout_s: Optional[int] = None) -> list:
         """Member lists: non-slicer axes as (unique_name, caption) tuples."""
-        return self._client.execute_axes(self._guard(mdx))
+        mdx = self._guard(mdx)
+        return self._client.execute_axes(mdx, timeout_s) if timeout_s else self._client.execute_axes(mdx)
