@@ -125,6 +125,9 @@ class XMLAClient:
         self.timeout = timeout
         self.effective_user = effective_user
         self.max_timeout = int(max_timeout)
+        # Off by default: any <Error> anywhere raises. On, an <Error> INSIDE a cell's <FmtValue> (the cell's FORMAT_STRING
+        # failed; its <Value> is intact) is skipped so the caller can read the value; every other error still raises.
+        self.allow_fmt_errors = False
         self.command_timeout = min(int(command_timeout or 60), self.max_timeout)
         self._gate = _gate(endpoint, max_concurrency)
         self._auth = None
@@ -169,7 +172,16 @@ class XMLAClient:
             raise XMLAError(f"XMLA SOAP fault: {msg[:300]}")
         # SSAS reports query errors IN-BAND (HTTP 200) as <Messages><Error .../></Messages>,
         # not as a SOAP Fault — surface those instead of laundering them into a silent None.
+        skip = set()
+        if self.allow_fmt_errors:
+            # ElementTree has no parent pointer: collect the Error ids under each FmtValue that has children (a healthy
+            # FmtValue is text only, so a healthy reply costs nothing extra). Any depth, any form of the Error.
+            for f in root.iter():
+                if _local(f.tag) == "FmtValue" and len(f) > 0:
+                    skip.update(id(e) for e in f.iter() if _local(e.tag) in ("Error", "Exception"))
         for el in root.iter():
+            if id(el) in skip:
+                continue
             if _local(el.tag) in ("Error", "Exception"):
                 desc = el.get("Description") or "".join(el.itertext()).strip()
                 if _TIMEOUT_TEXT.search(_NAMES.sub(" ", desc)):
